@@ -449,10 +449,59 @@ def test_not_wave_separated_tdm_skips():
     r = evaluate(_vw8_state(enableTDMA=0))
     assert r["applicable"] is False and "not wave-separated TDM" in r["reason"]
 
-def test_localsplitu_skips():
-    # LocalSplitU>1 changes the LDS reduction layout the offsets assume -> reject.
-    r = evaluate(_vw8_state(LocalSplitU=2))
-    assert r["applicable"] is False and "LocalSplitU" in r["reason"]
+def test_localsplitu_b_active_bcontig():
+    # LSU=2 with MIWaveGroup=[1,2]: 4 waves, 2 components, and the B dim owns the low wave bit
+    # (w = 2*lsu + wtidB) -> B active, A shared/baseline. LSU splits the unroll, so the footprints
+    # and the layout are the [1,4] ones: [B0][A whole][B1].
+    r = evaluate(_vw8_state(MIWaveGroup=[1, 2], LocalSplitU=2))
+    assert r["applicable"] is True and r["reason"] == "bcontig-asym"
+    o = r["offsets"]
+    # fB=33024 (MT1=256 -> compCols 128), fA=16512 (MT0=128, one comp 64 rows).
+    assert o["ldsBaseB"] == 0 and o["ldsBaseA"] == 33024
+    assert o["writeStrideBytes"] == 33024 + 2 * 16512
+    assert o["aBaseline"] is True and o["activeTC"] == "B"
+
+def test_localsplitu_a_active_bcontig():
+    # Mirror: MIWaveGroup=[2,1] + LSU=2 puts the low wave bit on the A dim -> A active, B shared.
+    r = evaluate(_vw8_state(MIWaveGroup=[2, 1], LocalSplitU=2))
+    assert r["applicable"] is True and r["reason"] == "bcontig-asym"
+    o = r["offsets"]
+    assert o["ldsBaseA"] == 0 and o["ldsBaseB"] == 33024
+    assert o["writeStrideBytes"] == 33024 + 2 * 16512
+    assert o["bBaseline"] is True and o["activeTC"] == "A"
+
+def test_localsplitu_no_tile_dim_skips():
+    # LSU=4 leaves MIWaveGroup=[1,1]: every wave reads all of both tiles, so both ports hit every
+    # address and no placement separates them.
+    r = evaluate(_vw8_state(MIWaveGroup=[1, 1], LocalSplitU=4))
+    assert r["applicable"] is False and "MIWaveGroup" in r["reason"]
+
+def test_localsplitu_scales_numcomp():
+    # NumWaves counts LSU waves, so [2,2]+LSU2 is 8 waves = 4 components -> the numComp gate rejects.
+    r = evaluate(_vw8_state(NumWaves=8, MIWaveGroup=[2, 2], LocalSplitU=2))
+    assert r["applicable"] is False and "numComp!=2" in r["reason"]
+
+def test_localsplitu_needs_coarse_active():
+    # One wave per component: the jump rides the wave stride, so a narrower VW (whose vIdx groups
+    # interleave across waves) has no place to put it.
+    r = evaluate(_vw8_state(MIWaveGroup=[1, 2], LocalSplitU=2, VectorWidthB=4))
+    assert r["applicable"] is False and "coarse" in r["reason"]
+
+def test_localsplitu_compsplit_needs_two_waves_per_comp():
+    # TDMSplit + VW==WaveTile/2 is componentSplit, which reads its jump off the wave-pair index.
+    # LSU leaves one wave per component, so there is no pair -> reject rather than emit the
+    # baseline wave offset.
+    r = evaluate(_vw8_state(MIWaveGroup=[1, 2], LocalSplitU=2, TDMSplit=1, VectorWidthB=4))
+    assert r["applicable"] is False and "two waves per component" in r["reason"]
+
+def test_localsplitu_coarse_tdmsplit_port_axis():
+    # Coarse active + TDMSplit still splits on the port axis; with one wave per component that is
+    # the same partition as the wave axis, so the offsets match the non-TDMSplit layout.
+    r = evaluate(_vw8_state(MIWaveGroup=[1, 2], LocalSplitU=2, TDMSplit=1))
+    assert r["applicable"] is True and r["reason"] == "portaxis-asym"
+    assert r["offsets"].get("portSplitB") is True and r["offsets"].get("aBaseline") is True
+    assert r["offsets"]["writeStrideBytes"] == \
+        evaluate(_vw8_state(MIWaveGroup=[1, 2], LocalSplitU=2))["offsets"]["writeStrideBytes"]
 
 def test_numcomp_not_2_skips():
     # NumWaves//2 != 2 (NumWaves=6 -> 3 components); write/read both assume exactly 2 comps.

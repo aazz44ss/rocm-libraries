@@ -3,7 +3,8 @@ TestParameters:
 
 # Functional test for the gfx1250 LDS segment-conflict interleave. Each problem runs baseline
 # (LDSSegmentInterleave=0) and interleaved (=1) vs the CPU reference; both oracle branches are
-# covered (tight fA+fB>=64KiB, aligned <64KiB). bf16=[2,2] no-scale; mxf8=asym+MX scales; mxf4=fp4 + VWA=WaveTileA/2.
+# covered (tight fA+fB>=64KiB, aligned <64KiB). bf16=[2,2] no-scale; mxf8=asym+MX scales;
+# mxf4=fp4 + VWA=WaveTileA/2 + the LocalSplitU=2 wave grids.
 
 GlobalParameters:
   PrintSolutionRejectionReason: True
@@ -200,12 +201,36 @@ BenchmarkProblems:
       ForkParameters:
         - UseSgprForGRO: [0]
         - ForceDisableShadowInit: [true]
-        - MatrixInstruction:
-          - [16, 16, 128, 1,  1,  8, 8,  2, 2]   # [2,2] tight (VWA=4 = WaveTileA/2)
-          - [16, 16, 128, 1,  1,  8, 4,  2, 2]   # [2,2] aligned
-          - [16, 16, 128, 1,  1,  8, 7,  2, 2]   # [2,2] odd WaveTileB: bcontig + fp4 pad
-          - [16, 16, 128, 1,  1,  8, 1,  4, 1]   # [4,1] extreme (WaveTileA=8, N=16)
-          - [16, 16, 128, 1,  1,  1, 8,  1, 4]   # [1,4] extreme (M=16, WaveTileB=8)
+        # Grouped so the LocalSplitU shapes can carry WorkGroup[2]; WorkGroup[0]/[1] are derived
+        # from the MatrixInstruction either way. LSU=2 keeps NumWaves at 4, so the wave grid is
+        # [2,1]/[1,2]: the dim that is 2 owns the read port and is the active operand, with one
+        # wave per component instead of two. LSU splits the unroll, so its read offset has to stay
+        # inside a component -- validated here against the same shape's baseline layout.
+        - Groups:
+          - - MatrixInstruction: [16, 16, 128, 1,  1,  8, 8,  2, 2]   # [2,2] tight (VWA=4 = WaveTileA/2)
+              WorkGroup: [32, 4, 1]
+            - MatrixInstruction: [16, 16, 128, 1,  1,  8, 4,  2, 2]   # [2,2] aligned
+              WorkGroup: [32, 4, 1]
+            - MatrixInstruction: [16, 16, 128, 1,  1,  8, 7,  2, 2]   # [2,2] odd WaveTileB: bcontig + fp4 pad
+              WorkGroup: [32, 4, 1]
+            - MatrixInstruction: [16, 16, 128, 1,  1,  8, 1,  4, 1]   # [4,1] extreme (WaveTileA=8, N=16)
+              WorkGroup: [64, 2, 1]
+            - MatrixInstruction: [16, 16, 128, 1,  1,  1, 8,  1, 4]   # [1,4] extreme (M=16, WaveTileB=8)
+              WorkGroup: [16, 8, 1]
+            # LSU's sideways store needs NumThreads % MacroTile0 == 0, so MT0 stays <= 128; at that
+            # tile the fork's DepthU only reaches the aligned branch, so the tight pair pins 1024
+            # (a group entry overrides the fork list). DepthU 1024 also matches the shape the mxfp4
+            # tuning configs run.
+            - MatrixInstruction: [16, 16, 128, 1,  1,  8, 4,  1, 2]   # [1,2] LSU2, B active, tight
+              WorkGroup: [16, 4, 2]
+              DepthU: 1024
+            - MatrixInstruction: [16, 16, 128, 1,  1,  4, 8,  2, 1]   # [2,1] LSU2, A active, tight
+              WorkGroup: [32, 2, 2]
+              DepthU: 1024
+            - MatrixInstruction: [16, 16, 128, 1,  1,  8, 4,  1, 2]   # [1,2] LSU2, B active, aligned
+              WorkGroup: [16, 4, 2]
+            - MatrixInstruction: [16, 16, 128, 1,  1,  4, 8,  2, 1]   # [2,1] LSU2, A active, aligned
+              WorkGroup: [32, 2, 2]
         - DepthU: [512]
         - TDMIterateMode: [-1]
         - TDMInst: [3]
@@ -244,7 +269,10 @@ BenchmarkProblems:
       BenchmarkJoinParameters:
       BenchmarkFinalParameters:
         - ProblemSizes:
-          - Exact: [1026, 1026, 1, 2592]
-          - Exact: [1024, 1024, 1, 2560]
+          # PrefetchGlobalRead=2 peels two iterations, so K must exceed 3*DepthU for the
+          # steady-state loop body to run at all -- at 2*DepthU these shapes only exercise
+          # the prologue and drain. 5120 gives 5 iterations at DepthU 1024 and 10 at 512.
+          - Exact: [1026, 1026, 1, 5152]
+          - Exact: [1024, 1024, 1, 5120]
         - ActivationArgs:
           - [Enum: none]

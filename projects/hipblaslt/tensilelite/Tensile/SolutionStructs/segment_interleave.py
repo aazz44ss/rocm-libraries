@@ -37,6 +37,15 @@ layout.
                       halved, but with no extra loads (splitting by port here would cost a second
                       load).
 
+[2,1]/[1,2] with LocalSplitU=2: LSU splits the unroll, not the tile, so the components and their
+placement are unaffected (an LSU group reads the same rows at its own K offset, which stays inside a
+component). What LSU changes is the wave grid. A wave's read port is the low bit of its index, and
+the index runs the A dim first, then the B dim, then LSU (w = lsu*wgM*wgN + wtidB*wgM + wtidA), so
+the dim that is 2 owns the port and is the active operand, exactly as for [4,1]/[1,4]. The shared
+operand's dim is 1, so both ports read all of it and no placement can separate them; it stays
+baseline. The active dim holds one wave per component rather than the two [4,1]/[1,4] have (the same
+mapping [2,2] gives its A), so the whole component jump rides the wave stride.
+
 Every layout is either tight (no extra LDS) or aligned (padded to a segment boundary, which uses more
 LDS and needs PrefetchGlobalRead=2).
 """
@@ -90,6 +99,13 @@ def _coarse(state, tc):
     vw = state["VectorWidthA"] if tc == "A" else state["VectorWidthB"]
     mi_threads = min(state["MatrixInstM"], state["MatrixInstN"])
     return W > 0 and mi_threads * vw >= mt // W
+
+def _waves_per_comp(state, tc):
+    # Waves of this tensor's grid dim that share one component. numComp counts every wave pair in
+    # the workgroup (LocalSplitU included) while the grid dim counts only the waves that walk this
+    # tile, so LSU=2 turns the 2 of [4,1]/[1,4] into 1.
+    numComp = state["NumWaves"] // 2
+    return _wactive(state, tc) // numComp if numComp else 0
 
 def _port_split(state, tc):
     # VW==WaveTile/2 (2 vIdx per port) with TDMSplit. A smaller VW would need a >2-way split.
@@ -164,6 +180,11 @@ def _evaluate_asymmetric(state):
             return _no("TDMSplit asymmetric: active VW must be WaveTile or WaveTile/2")
         # VW==WaveTile splits by read port; VW==WaveTile/2 can't (needs >2-way) so it splits by component.
         useCompAxis = _port_split(state, activeTC) and not _coarse(state, activeTC)
+        if useCompAxis and _waves_per_comp(state, activeTC) != 2:
+            # componentSplit reads its segment jump off the wave-pair index. With one wave per
+            # component (LocalSplitU) there is no pair, so the jump would have to ride the read
+            # port -- a placement only the [2,2] portSplitA emit path implements.
+            return _no("compaxis-asym: VW==WaveTile/2 needs two waves per component")
         splitKey = "componentSplit" if useCompAxis else ("portSplitA" if activeTC == "A" else "portSplitB")
         strideAct = fAct + 2 * fSh
         c0end = (base + fActData - 1) // SEG
@@ -243,16 +264,17 @@ def evaluate(state):
     if tuple(state.get("ISA", ()))[:2] != (12, 5):             return _no("not gfx1250")
     if not (state.get("enableTDMA") and state.get("enableTDMB") and state["NumWaves"] > 1):
         return _no("not wave-separated TDM")
-    if state.get("LocalSplitU", 1) > 1:
-        return _no("LocalSplitU>1")
+    # Unroll-major keeps a row's whole unroll contiguous, so a LocalSplitU group's K offset stays
+    # inside its component instead of jumping tiles (see the LSU note in the module docstring).
     if not state.get("UnrollMajorLDSA") or not state.get("UnrollMajorLDSB"):
         return _no("not unrollMajor")
     # DirectToVgpr operands are not in LDS, so segment placement does not apply.
     if state.get("DirectToVgprA") or state.get("DirectToVgprB"):
         return _no("DirectToVgpr operand not LDS-resident")
-    # numComp==2 (NumWaves==4) restricts MIWaveGroup to {[2,2],[4,1],[1,4]}, all with even waves
-    # per active dim. [2,2] interleaves both tensors; [4,1]/[1,4] have one active + one shared
-    # tensor and are handled by _evaluate_asymmetric below.
+    # numComp==2 (NumWaves==4) restricts MIWaveGroup to {[2,2],[4,1],[1,4]} at LocalSplitU=1 and to
+    # {[2,1],[1,2]} at LocalSplitU=2 ([1,1] at 4 is rejected below), all with an even wave count on
+    # the active dim. [2,2] interleaves both tensors; the rest have one active + one shared tensor
+    # and are handled by _evaluate_asymmetric below.
     if state["NumWaves"] // 2 != 2:                             return _no("numComp!=2")
     if pt.get("Sparse"):
         return _no("sparse")
