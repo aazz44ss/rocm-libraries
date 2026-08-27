@@ -5821,6 +5821,25 @@ class Solution(collections.abc.Mapping):
         if state["LoopIters"] % (state["PrefetchLocalRead"]+1) != 0:
           reject(state, "dot2 kernel does not support LoopIters(%u) %% (PLR+1)(%u) != 0" % (state["LoopIters"], state["PrefetchLocalRead"]+1))
 
+    # Same constraint as the dot2 case above, for the matrix-instruction path. ClusterLocalRead=0
+    # sizes the local-read VGPR buffer to PLR+1: the MFMA for sub-iteration u reads buffer
+    # u % (PLR+1), while the read feeding it writes (u + numItersPLR) % (PLR+1). Those two agree
+    # across the loop back edge only when the buffer count divides LoopIters -- otherwise the reads
+    # a trip prefetches land in buffers the next trip's MFMAs never look at, accumulating the right
+    # number of products from the wrong sub-iterations. numItersPLR is the effective prefetch
+    # distance, derived the way KernelWriter derives it; at 0 nothing crosses the back edge.
+    # ClusterLocalRead=1 sizes the buffer to LoopIters and ForceUnrollSubIter collapses every
+    # sub-iteration onto one buffer, so neither can split a chain this way.
+    if state["EnableMatrixInstruction"] and not state["ClusterLocalRead"] \
+       and not state["ForceUnrollSubIter"]:
+      wlr = max(state["LocalReadVectorWidthA"] // state["MIInputPerThread"], 1) \
+            if state["LocalReadVectorWidthA"] >= state["MIInputPerThread"] else 1
+      numItersPLR = state["PrefetchLocalRead"] % max(state["LoopIters"] // wlr, 1)
+      if numItersPLR and state["LoopIters"] % (state["PrefetchLocalRead"]+1) != 0:
+        reject(state, printRejectionReason, "ClusterLocalRead=0 requires LoopIters(%u) %% (PrefetchLocalRead+1)(%u) == 0" \
+               % (state["LoopIters"], state["PrefetchLocalRead"]+1))
+        return
+
     # reject iterations are not enough to use wider local read
     if state["EnableMatrixInstruction"] and state["PrefetchLocalRead"] > 0:
       # Multiple = WLR-size / input-size = how many iters could be covered by one WLR ?
