@@ -1842,6 +1842,23 @@ def test_vector_width_b_selects_the_derived_pad(gp_gfx1250, gfx1250_iim, assembl
   assert "TDMSLP" not in asm
 
 
+@pytest.mark.parametrize("dtype, tdm, widths", [("F8", True, [8, 16, 16, 16]), ("B", True, [8, 8, 8, 8]),
+                                                ("F8", False, [8, 16, 8, 8]), ("B", False, [8, 8, 8, 8])])
+def test_default_store_width_is_one_16_byte_ds_store(gp_gfx1250, gfx1250_iim, assembler, capsys, dtype, tdm, widths):
+  """Without SourceSwap, StoreVectorWidth -1 is VectorWidthA * 8 while that is at most 16 bytes of D. Above it a
+  TDMStoreInst kernel stores 16 bytes, one ds_store_b128, and any other kernel the 8 rows of one matrix instruction."""
+  problemType = {key: dtype for key in ("DataType", "MacDataTypeA", "MacDataTypeB", "DestDataType")}
+  mi = [16, 16, 64 if dtype == "F8" else 32, 1, 1, 8, 8, 2, 2]
+  for vwa, width in zip((1, 2, 4, 8), widths):
+    sol, asm = _emit_asm(gfx1250_iim, assembler, mi=mi, TDMStoreInst=tdm, VectorWidthA=vwa, VectorWidthB=4,
+                         ProblemType=problemType)
+    assert sol.get("Valid"), capsys.readouterr().out
+    assert sol["StoreVectorWidth"] == width, vwa
+    if tdm:
+      stores = set(re.findall(r"^\s*(ds_store_b\d+) .*// stage D", asm, re.M))
+      assert stores == {"ds_store_b%u" % (8 * width * int(DataType(dtype).numBytes()))}, (vwa, stores)
+
+
 @pytest.mark.parametrize("maxLds, pad", [(264192, 2), (263168, 1), (262144, 0)])
 def test_pad_steps_down_while_the_padded_tile_does_not_fit_the_lds(gp_gfx1250, gfx1250_iim, assembler, capsys,
                                                                    maxLds, pad):

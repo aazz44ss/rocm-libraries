@@ -7880,6 +7880,10 @@ class Solution(collections.abc.Mapping):
             state["StoreVectorWidth"] = state["MIOutputVectorWidth"]
             if state["VectorWidthA"] * state["MIOutputVectorWidth"] <= 4 / state["ProblemType"]["DestDataType"].numRegisters():
               state["StoreVectorWidth"] = state["VectorWidthA"] * state["MIOutputVectorWidth"]
+            elif state["TDMStoreInst"]:
+              # The TDM block stages D with ds_store, at most 16 bytes per lane. A lane has more contiguous rows than
+              # that here, so take the widest ds_store, not the rows of one matrix instruction.
+              state["StoreVectorWidth"] = max(state["MIOutputVectorWidth"], int(4 / state["ProblemType"]["DestDataType"].numRegisters()))
           # The classic LocalSplitU store hands each group a strided slice of
           # the output, so a thread's elements are not contiguous and the store
           # can only go one element at a time. The subtile path reduces to one
