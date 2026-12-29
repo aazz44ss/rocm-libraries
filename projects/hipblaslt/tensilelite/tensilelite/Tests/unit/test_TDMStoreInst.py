@@ -310,34 +310,53 @@ def test_pad_is_16_bytes_per_column_at_an_odd_vector_width_b(dest, svw, pads, vw
 
 @pytest.mark.parametrize("vwb", [1, 3])
 @pytest.mark.parametrize("dest, svw, pads", [
-  ("b", 1, [4, 2, 0]), ("b", 2, [4, 2, 0]), ("b", 4, [4, 2, 0]), ("s", 1, [2, 1, 0]), ("s", 2, [2, 1, 0]),
-  ("f8", 4, [8, 4, 0]), ("f8", 8, [8, 4, 0]), ("d", 1, [1, 0]),
+  ("b", 1, [8, 4, 2, 0]), ("b", 2, [8, 4, 2, 0]), ("b", 4, [8, 4, 2, 0]), ("s", 1, [4, 2, 1, 0]), ("s", 2, [4, 2, 1, 0]),
+  ("f8", 4, [16, 8, 4, 0]), ("f8", 8, [16, 8, 4, 0]), ("d", 1, [2, 1, 0]),
 ])
-def test_odd_vector_width_b_keeps_8_bytes_with_narrower_stores(dest, svw, pads, vwb):
-  """The 16 bytes need 16-byte staging stores: a narrower store, such as the 2-byte store of bf16 at StoreVectorWidth
-  1, keeps 8 bytes, or one element of 8 bytes or more, at an odd VectorWidthB too."""
+def test_pad_does_not_depend_on_the_store_width(dest, svw, pads, vwb):
+  """Narrower staging stores get the 16 bytes per column of an odd VectorWidthB too: their lanes are as far apart."""
   bpe = int(DataType(dest).numBytes())
   state = _state(DestDataType=DataType(dest), SourceSwap=False, StoreVectorWidth=svw, VectorWidthB=vwb)
   assert svw * bpe < 16 and tdmStoreLdsPads(state) == pads
-  assert pads[0] * bpe == max(8, bpe)
+  assert pads[0] * bpe == 16
 
 
-@pytest.mark.parametrize("vwb", [2, 4, 6, 8])
-def test_pad_stays_8_bytes_per_column_at_an_even_vector_width_b(vwb):
-  """At an even VectorWidthB the pad stays at 8 bytes per column, which keeps the 16-byte staging stores 8-byte
-  aligned; 4 bytes is only the fallback."""
-  assert tdmStoreLdsPads(_state(SourceSwap=False, VectorWidthB=vwb)) == [4, 2, 0]
+@pytest.mark.parametrize("vwb, pads", [(2, [4, 2, 0]), (6, [4, 2, 0]), (4, [2, 0]), (8, [4, 2, 0])])
+def test_pad_at_an_even_vector_width_b(vwb, pads):
+  """VectorWidthB columns share the 16 bytes between two lanes: 8 bytes per column at a VectorWidthB of 2 and 6 and 4 at
+  4. At 8 they would be 2 bytes, not a whole DWORD, so the pad stays at 8 bytes."""
+  assert tdmStoreLdsPads(_state(SourceSwap=False, VectorWidthB=vwb)) == pads
 
 
-@pytest.mark.parametrize("overrides", [{"MacroTile0": 48, "DestDataType": DataType("f8"), "StoreVectorWidth": 16},
-                                       {"EnableMatrixInstruction": False}], ids=["pitch_16_mod_32", "valu"])
-def test_odd_vector_width_b_keeps_8_bytes_outside_its_layout(overrides):
-  """An odd VectorWidthB with one 16-byte store per lane takes 16 bytes only with the matrix-instruction layout and an
-  unpadded pitch of a multiple of 32 bytes, where 16 bytes put neighbouring lanes an odd multiple of 16 bytes apart;
-  otherwise the pad stays at 8 bytes."""
-  state = _state(SourceSwap=False, VectorWidthB=1, **overrides)
-  bpe = int(state["ProblemType"]["DestDataType"].numBytes())
-  assert tdmStoreLdsPads(state)[0] * bpe == 8
+def _lanesOnOneBank(state, pad):
+  """The most lanes of a half-wave one of the 64 4-byte LDS banks gets from their 16-byte staging stores, over the
+  columns of a VectorWidthB group."""
+  bpe, vwb = int(state["ProblemType"]["DestDataType"].numBytes()), state["VectorWidthB"]
+  pitch = (state["MacroTile0"] + pad) * bpe
+  return max(max(Counter(dword % 64 for lane in range(16) for start in [(lane * vwb + column) * pitch]
+                         for dword in range(start // 4, (start + 15) // 4 + 1)).values()) for column in range(vwb))
+
+
+@pytest.mark.parametrize("mt0", [16, 48, 256, 272, 496, 512])
+@pytest.mark.parametrize("vwb, lanes", [(1, 1), (2, 1), (4, 1), (8, 4)])
+@pytest.mark.parametrize("dest, svw", [("b", 8), ("f8", 16)])
+def test_pad_spreads_the_lanes_over_the_banks(dest, svw, vwb, lanes, mt0):
+  """The derived pad gives every lane of a staging store its own banks up to a VectorWidthB of 4, for every MacroTile0;
+  at 8 it leaves four lanes on a bank."""
+  state = _state(DestDataType=DataType(dest), SourceSwap=False, StoreVectorWidth=svw, VectorWidthB=vwb, MacroTile0=mt0)
+  assert _lanesOnOneBank(state, tdmStoreLdsPads(state)[0]) == lanes
+
+
+def test_no_pad_where_the_columns_already_spread_the_lanes():
+  """fp8 columns of an odd multiple of 16 rows already are an odd multiple of 16 bytes apart at a VectorWidthB of 1, and
+  a pad of 16 bytes would undo that."""
+  state = _state(SourceSwap=False, VectorWidthB=1, MacroTile0=48, DestDataType=DataType("f8"), StoreVectorWidth=16)
+  assert tdmStoreLdsPads(state) == [0]
+
+
+def test_valu_kernels_keep_8_bytes():
+  """The rule follows the lane layout of the matrix instructions; a VALU kernel keeps 8 bytes per column."""
+  assert tdmStoreLdsPads(_state(SourceSwap=False, VectorWidthB=1, EnableMatrixInstruction=False)) == [4, 2, 0]
 
 
 @pytest.mark.parametrize("dest, svw, vwb", [
@@ -1824,15 +1843,14 @@ def test_source_swap_0_derives_8_bytes_per_column(gp_gfx1250, gfx1250_iim, assem
   assert "TDMSLP" not in asm
 
 
-@pytest.mark.parametrize("swap, vwb, svw, pad", [(False, 1, 8, 8), (False, 1, 4, 4), (False, 2, 8, 4), (False, 8, 8, 4),
-                                                 (True, 1, 1, 0), (True, 2, 1, 0), (True, 8, 1, 0)],
-                         ids=["source_swap_0_vwb1", "source_swap_0_vwb1_svw4", "source_swap_0_vwb2",
+@pytest.mark.parametrize("swap, vwb, svw, pad", [(False, 1, 8, 8), (False, 1, 4, 8), (False, 2, 8, 4), (False, 4, 8, 2),
+                                                 (False, 8, 8, 4), (True, 1, 1, 0), (True, 2, 1, 0), (True, 8, 1, 0)],
+                         ids=["source_swap_0_vwb1", "source_swap_0_vwb1_svw4", "source_swap_0_vwb2", "source_swap_0_vwb4",
                               "source_swap_0_vwb8", "source_swap_1_vwb1", "source_swap_1_vwb2", "source_swap_1_vwb8"])
 def test_vector_width_b_selects_the_derived_pad(gp_gfx1250, gfx1250_iim, assembler, capsys, swap, vwb, svw, pad):
-  """The bf16 kernel derives a pad of 8 elements, 16 bytes per column, without SourceSwap at a VectorWidthB of 1 and
-  StoreVectorWidth 8; at StoreVectorWidth 4 its 8-byte stores keep 4 elements, 8 bytes, as an even VectorWidthB does;
-  with SourceSwap it derives 0 at every VectorWidthB. Every descriptor of D and C has tile0 MacroTile0 + pad, and the
-  kernel name carries no pad token."""
+  """Without SourceSwap the bf16 kernel derives 16, 8, 4 and 8 bytes per column at a VectorWidthB of 1, 2, 4 and 8,
+  whatever its StoreVectorWidth; with SourceSwap it derives 0 at every VectorWidthB. Every descriptor of D and C has
+  tile0 MacroTile0 + pad, and the kernel name carries no pad token."""
   sol, asm = _emit_asm(gfx1250_iim, assembler, TDMStoreInst=True, SourceSwap=swap, VectorWidthA=1, VectorWidthB=vwb,
                        StoreVectorWidth=svw)
   assert sol.get("Valid"), capsys.readouterr().out
